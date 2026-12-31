@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	thoon "github.com/thoon-dev/thoon-sdk-go"
+	thoon "github.com/thoon-dev/thoon-go"
 )
 
 // UpdatePrompt describes a user-facing update prompt ready to render in a Fyne

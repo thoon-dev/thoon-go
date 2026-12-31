@@ -9,7 +9,7 @@ import (
 	"net/url"
 	"strings"
 
-	thoon "github.com/thoon-dev/thoon-sdk-go"
+	thoon "github.com/thoon-dev/thoon-go"
 )
 
 // GitHubReleasesURL returns the Thoon GitHub Releases-compatible JSON feed URL

@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	thoon "github.com/thoon-dev/thoon-sdk-go"
+	thoon "github.com/thoon-dev/thoon-go"
 )
 
 // Config configures a Wails Crash Guard and update check bridge.

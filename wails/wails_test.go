@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	thoon "github.com/thoon-dev/thoon-sdk-go"
+	thoon "github.com/thoon-dev/thoon-go"
 )
 
 func TestBridgeLifecycleAndUpdateCheck(t *testing.T) {
