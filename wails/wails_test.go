@@ -11,6 +11,8 @@ import (
 	thoon "github.com/thoon-dev/thoon-go"
 )
 
+func strPtr(s string) *string { return &s }
+
 func TestBridgeLifecycleAndUpdateCheck(t *testing.T) {
 	var mu sync.Mutex
 	var paths []string
@@ -22,7 +24,7 @@ func TestBridgeLifecycleAndUpdateCheck(t *testing.T) {
 		case "/u/acme/desk/ch/stable/generic.json":
 			_ = json.NewEncoder(w).Encode(thoon.Release{
 				Version: "2.0.0",
-				Notes:   "Major update",
+				Notes:   strPtr("Major update"),
 				Assets: []thoon.Asset{{
 					ID: "a1", Platform: "darwin", Arch: "aarch64", Kind: "full", Component: "main",
 					FileName: "app.dmg", SHA256: "abc", URL: "https://api.thoon.dev/r/a1",
@@ -46,10 +48,14 @@ func TestBridgeLifecycleAndUpdateCheck(t *testing.T) {
 	}
 
 	var notified string
+	var reportedErr error
 	bridge, err := NewBridge(Config{
 		Client: client,
 		OnUpdate: func(res *thoon.UpdateResult) {
 			notified = res.Release.Version
+		},
+		OnError: func(err error) {
+			reportedErr = err
 		},
 	})
 	if err != nil {
@@ -64,8 +70,11 @@ func TestBridgeLifecycleAndUpdateCheck(t *testing.T) {
 	}
 
 	res, err := bridge.CheckForUpdates(ctx)
-	if err != nil || res.Status != "available" || notified != "2.0.0" {
+	if err != nil || res.Status != thoon.StatusAvailable || notified != "2.0.0" {
 		t.Fatalf("unexpected update result: res=%+v err=%v notified=%q", res, err, notified)
+	}
+	if reportedErr != nil {
+		t.Fatalf("unexpected reported error: %v", reportedErr)
 	}
 	if bridge.LastCheck() == nil || bridge.LastCheck().Release.Version != "2.0.0" {
 		t.Fatalf("expected cached check")

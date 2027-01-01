@@ -11,23 +11,31 @@ import (
 	thoon "github.com/thoon-dev/thoon-go"
 )
 
+func strPtr(s string) *string { return &s }
+
 func TestGitHubReleasesURL(t *testing.T) {
-	got := GitHubReleasesURL(thoon.Options{
+	got, err := GitHubReleasesURL(thoon.Options{
 		Org:     "acme",
 		Project: "cli",
 		Channel: "beta",
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	want := "https://api.thoon.dev/u/acme/cli/ch/beta/github-releases.json"
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 
-	custom := GitHubReleasesURL(thoon.Options{
+	custom, err := GitHubReleasesURL(thoon.Options{
 		Org:         "acme",
 		Project:     "cli",
 		Channel:     "",
 		FeedBaseURL: "https://cdn.example.com/",
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	wantCustom := "https://cdn.example.com/ch/stable/github-releases.json"
 	if custom != wantCustom {
 		t.Fatalf("got %q, want %q", custom, wantCustom)
@@ -52,7 +60,7 @@ func TestCheckAndReport(t *testing.T) {
 			}
 			_ = json.NewEncoder(w).Encode(thoon.Release{
 				Version: "1.5.0",
-				Notes:   "Update",
+				Notes:   strPtr("Update"),
 				Assets: []thoon.Asset{{
 					ID: "a1", Platform: "linux", Arch: "x86_64", Kind: "full", Component: "cli",
 					FileName: "cli.tar.gz", SHA256: "abc", URL: "https://api.thoon.dev/r/a1",
@@ -76,8 +84,8 @@ func TestCheckAndReport(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	res, err := CheckAndReport(ctx, client)
-	if err != nil || res.Status != "available" || res.Release.Version != "1.5.0" {
+	res, err := CheckAndReport(ctx, client, nil)
+	if err != nil || res.Status != thoon.StatusAvailable || res.Release.Version != "1.5.0" {
 		t.Fatalf("unexpected result: res=%+v err=%v", res, err)
 	}
 
@@ -85,7 +93,7 @@ func TestCheckAndReport(t *testing.T) {
 	failCheck = true
 	mu.Unlock()
 
-	if _, err := CheckAndReport(ctx, client); err == nil {
+	if _, err := CheckAndReport(ctx, client, nil); err == nil {
 		t.Fatal("expected error when server returns 500")
 	}
 

@@ -30,39 +30,34 @@ type Config struct {
 	ReportTimeout time.Duration
 	// Optional UI callback (for example, wrapping a Fyne dialog.ShowConfirm).
 	ShowPrompt func(UpdatePrompt)
+	// Optional callback invoked when telemetry or update check errors occur.
+	OnError func(error)
 }
 
 // Helper coordinates Fyne app lifecycle telemetry, crash reporting, and update prompts.
 type Helper struct {
-	client        *thoon.Client
-	appName       string
-	reportTimeout time.Duration
-	showPrompt    func(UpdatePrompt)
+	lc         *thoon.Lifecycle
+	appName    string
+	showPrompt func(UpdatePrompt)
 
-	mu      sync.Mutex
-	started bool
-	stopped bool
-	prompt  *UpdatePrompt
+	mu     sync.Mutex
+	prompt *UpdatePrompt
 }
 
 // NewHelper creates a Fyne helper around an initialized thoon.Client.
 func NewHelper(cfg Config) (*Helper, error) {
-	if cfg.Client == nil {
-		return nil, fmt.Errorf("thoon/fyne: client is required")
+	lc, err := thoon.NewLifecycle(cfg.Client, cfg.ReportTimeout, cfg.OnError)
+	if err != nil {
+		return nil, fmt.Errorf("thoon/fyne: %w", err)
 	}
 	name := cfg.AppName
 	if name == "" {
 		name = "Application"
 	}
-	timeout := cfg.ReportTimeout
-	if timeout <= 0 {
-		timeout = 5 * time.Second
-	}
 	return &Helper{
-		client:        cfg.Client,
-		appName:       name,
-		reportTimeout: timeout,
-		showPrompt:    cfg.ShowPrompt,
+		lc:         lc,
+		appName:    name,
+		showPrompt: cfg.ShowPrompt,
 	}, nil
 }
 
@@ -70,42 +65,36 @@ func NewHelper(cfg Config) (*Helper, error) {
 // (`SetOnStarted`, `SetOnStopped`).
 func (h *Helper) AttachLifecycle() (onStarted func(), onStopped func()) {
 	onStarted = func() {
-		h.mu.Lock()
-		if h.started {
-			h.mu.Unlock()
-			return
-		}
-		h.started = true
-		h.mu.Unlock()
-
-		ctx, cancel := context.WithTimeout(context.Background(), h.reportTimeout)
-		defer cancel()
-		_ = h.client.ReportStart(ctx)
+		h.lc.ReportStartOnce(context.Background())
 	}
 	onStopped = func() {
-		h.mu.Lock()
-		h.stopped = true
-		h.mu.Unlock()
+		h.lc.MarkStopped()
 	}
 	return onStarted, onStopped
 }
 
 // ReportCrash sends a Crash Guard report tagged for Fyne.
 func (h *Helper) ReportCrash(ctx context.Context, errType, message, location string) error {
-	return h.client.ReportCrash(ctx, thoon.CrashReport{
+	err := h.lc.Client.ReportCrash(ctx, thoon.CrashReport{
 		ErrorType: errType,
 		Message:   message,
 		Signature: "fyne:" + location,
 	})
+	if err != nil {
+		h.lc.RecordError(err)
+	}
+	return err
 }
 
 // CheckAndPrompt checks for updates and builds an UpdatePrompt when a newer
 // release is available or a manual update is required.
 func (h *Helper) CheckAndPrompt(ctx context.Context) (*UpdatePrompt, error) {
-	res, err := h.client.CheckUpdate(ctx)
+	res, err := h.lc.Client.CheckUpdate(ctx)
 	if err != nil {
+		h.lc.RecordError(err)
 		return nil, err
 	}
+	h.lc.ClearError()
 	prompt := BuildPrompt(h.appName, res)
 	if prompt == nil {
 		return nil, nil
@@ -128,6 +117,11 @@ func (h *Helper) LastPrompt() *UpdatePrompt {
 	return h.prompt
 }
 
+// LastError returns the most recent telemetry or update check error, if any.
+func (h *Helper) LastError() error {
+	return h.lc.LastError()
+}
+
 // BuildPrompt converts a thoon.UpdateResult into a display-ready UpdatePrompt,
 // returning nil when the app is already up to date.
 func BuildPrompt(appName string, res *thoon.UpdateResult) *UpdatePrompt {
@@ -138,29 +132,36 @@ func BuildPrompt(appName string, res *thoon.UpdateResult) *UpdatePrompt {
 		appName = "Application"
 	}
 	switch res.Status {
-	case "available":
+	case thoon.StatusAvailable:
 		version := ""
 		notes := ""
 		if res.Release != nil {
 			version = res.Release.Version
-			notes = res.Release.Notes
+			if res.Release.Notes != nil {
+				notes = *res.Release.Notes
+			}
 		}
-		url := ""
+		dlURL := ""
 		if res.Asset != nil {
-			url = res.Asset.URL
+			dlURL = res.Asset.URL
 		}
 		return &UpdatePrompt{
 			Title:       fmt.Sprintf("%s %s is available", appName, version),
 			Message:     fmt.Sprintf("A new version (%s) of %s is ready to install.", version, appName),
 			Version:     version,
 			Notes:       notes,
-			DownloadURL: url,
+			DownloadURL: dlURL,
 			Mandatory:   false,
 		}
-	case "manual_update_required":
+	case thoon.StatusManualUpdateRequired:
+		notes := ""
+		if res.ManualUpdate != nil && res.ManualUpdate.Notes != nil {
+			notes = *res.ManualUpdate.Notes
+		}
 		return &UpdatePrompt{
 			Title:     fmt.Sprintf("Update required for %s", appName),
 			Message:   fmt.Sprintf("Please download the latest version of %s manually to continue.", appName),
+			Notes:     notes,
 			Mandatory: true,
 		}
 	default:

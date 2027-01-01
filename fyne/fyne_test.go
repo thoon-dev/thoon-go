@@ -11,6 +11,8 @@ import (
 	thoon "github.com/thoon-dev/thoon-go"
 )
 
+func strPtr(s string) *string { return &s }
+
 func TestHelperLifecycleAndPrompt(t *testing.T) {
 	var mu sync.Mutex
 	var calls int
@@ -22,7 +24,7 @@ func TestHelperLifecycleAndPrompt(t *testing.T) {
 		case "/u/acme/pad/ch/stable/generic.json":
 			_ = json.NewEncoder(w).Encode(thoon.Release{
 				Version: "1.5.0",
-				Notes:   "Bug fixes",
+				Notes:   strPtr("Bug fixes"),
 				Assets: []thoon.Asset{{
 					ID: "a1", Platform: "linux", Arch: "x86_64", Kind: "full", Component: "main",
 					FileName: "pad.tar.gz", SHA256: "abc", URL: "https://api.thoon.dev/r/a1",
@@ -82,11 +84,14 @@ func TestHelperLifecycleAndPrompt(t *testing.T) {
 }
 
 func TestBuildPromptVariants(t *testing.T) {
-	if p := BuildPrompt("Pad", &thoon.UpdateResult{Status: "current"}); p != nil {
+	if p := BuildPrompt("Pad", &thoon.UpdateResult{Status: thoon.StatusCurrent}); p != nil {
 		t.Fatalf("expected nil prompt for current status, got %+v", p)
 	}
-	req := BuildPrompt("Pad", &thoon.UpdateResult{Status: "manual_update_required"})
-	if req == nil || !req.Mandatory {
+	req := BuildPrompt("Pad", &thoon.UpdateResult{
+		Status:       thoon.StatusManualUpdateRequired,
+		ManualUpdate: &thoon.ManualUpdateDetails{Notes: strPtr("Please reinstall")},
+	})
+	if req == nil || !req.Mandatory || req.Notes != "Please reinstall" {
 		t.Fatalf("expected mandatory prompt, got %+v", req)
 	}
 }

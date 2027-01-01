@@ -1,6 +1,6 @@
 # Thoon SDK for Go
 
-Update checks, verified downloads and crash reports for Go apps that are published with [Thoon](https://thoon-docs.thoon.workers.dev). Standard library only.
+Update checks, atomic verified downloads, changelogs, and Crash Guard reports for Go apps published with [Thoon](https://docs.thoon.dev). Standard library only.
 
 > [!WARNING]
 > Experimental, before v1. The API can still change.
@@ -17,7 +17,6 @@ client, err := thoon.NewClient(thoon.Options{
 	Project:        "mytool",
 	Channel:        "stable",
 	CurrentVersion: "1.2.0",
-	BaseURL:        "https://thoon-api.thoon.workers.dev",
 })
 if err != nil {
 	return err
@@ -27,35 +26,40 @@ update, err := client.CheckUpdate(ctx)
 if err != nil {
 	return err
 }
-if update.Status == "available" && update.Asset != nil {
-	// Fails if the SHA-256 differs. Install the file only when this returns nil.
-	err = client.DownloadVerified(ctx, update.Asset, file)
+if update.Status == thoon.StatusAvailable && update.Asset != nil {
+	err = client.DownloadVerifiedToFile(ctx, update.Asset, "/tmp/mytool-update")
 }
 ```
 
-`BaseURL` defaults to `https://api.thoon.dev`, which is not live yet. Until it is, set it to `https://thoon-api.thoon.workers.dev`.
+## Features
+
+- Bounded default HTTP timeouts (`10s` metadata, `5s` telemetry, `15s` dial/TLS/header with no total timeout for downloads).
+- Safe redirect policy (max 5 hops, blocks non-HTTP(S) schemes and HTTPS-to-HTTP downgrades, strips `Authorization`, `X-License-Key`, `X-Device-Id`, and `Cookie` on origin change).
+- `ETag` / `If-None-Match` / `304 Not Modified` (`StatusNotModified`), `X-Thoon-Offered`, and structured `426` (`StatusManualUpdateRequired`).
+- Pre-flight `sha256` validation (strips `sha256:` prefix, requires 64 hex chars), constant-time verification, and atomic `DownloadVerifiedToFile`.
+- `Changelog(ctx, ChangelogOptions{Since, Limit, Cursor, IfNoneMatch})`.
+- `ReportStartWith(ctx, ReportStartOptions{Campaign, RollbackFromVersion, RebootReason})` and `zero_telemetry` auto-disable.
+- Shared `Lifecycle` coordinator with `OnError` callback for `wails` and `fyne`.
 
 | Package | For |
 | --- | --- |
-| `thoon` | Update checks, verified downloads, changelog and Crash Guard reports |
+| `thoon` | Update checks, verified downloads, changelog, Crash Guard, and shared lifecycle |
 | [`selfupdate`](selfupdate) | `go-selfupdate`, through Thoon's GitHub Releases API |
 | [`wails`](wails) | Wails v2 and v3 |
 | [`fyne`](fyne) | Fyne |
-
-Up to v0.1.0 the module was called `github.com/thoon-dev/thoon-sdk-go`. To upgrade, change the import path.
 
 ## Test
 
 ```bash
 go vet ./...
-go test ./...
+go test -race ./...
 ```
 
 ## Other languages
 
 [TypeScript](https://github.com/thoon-dev/thoon-ts) · [Rust](https://github.com/thoon-dev/thoon-rs) · [Swift](https://github.com/thoon-dev/thoon-swift) · [Python](https://github.com/thoon-dev/thoon-python) · [.NET](https://github.com/thoon-dev/thoon-dotnet) · [Dart and Flutter](https://github.com/thoon-dev/thoon-dart) · [Java and Kotlin](https://github.com/thoon-dev/thoon-java) · [C++](https://github.com/thoon-dev/thoon-cpp)
 
-[Docs](https://thoon-docs.thoon.workers.dev) · [CLI and GitHub Actions](https://github.com/thoon-dev/thoon) · [Examples](https://github.com/thoon-dev/examples)
+[Docs](https://docs.thoon.dev) · [CLI and GitHub Actions](https://github.com/thoon-dev/thoon) · [Examples](https://github.com/thoon-dev/examples)
 
 ## License
 

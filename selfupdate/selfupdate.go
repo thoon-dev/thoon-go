@@ -6,40 +6,27 @@ package selfupdate
 import (
 	"context"
 	"fmt"
-	"net/url"
-	"strings"
 
 	thoon "github.com/thoon-dev/thoon-go"
 )
 
 // GitHubReleasesURL returns the Thoon GitHub Releases-compatible JSON feed URL
-// (`/github-releases.json`). For `creativeprojects/go-selfupdate`, point
-// `EnterpriseBaseURL` at your project or channel base URL so it resolves
-// `/repos/{owner}/{repo}/releases`.
-func GitHubReleasesURL(opts thoon.Options) string {
-	ch := strings.TrimSpace(opts.Channel)
-	if ch == "" {
-		ch = "stable"
+// (`/github-releases.json`) by delegating to thoon.Client.
+func GitHubReleasesURL(opts thoon.Options) (string, error) {
+	if opts.CurrentVersion == "" {
+		opts.CurrentVersion = "0.0.0"
 	}
-	if strings.TrimSpace(opts.FeedBaseURL) != "" {
-		return fmt.Sprintf("%s/ch/%s/github-releases.json", strings.TrimRight(opts.FeedBaseURL, "/"), url.PathEscape(ch))
+	client, err := thoon.NewClient(opts)
+	if err != nil {
+		return "", err
 	}
-	base := strings.TrimSpace(opts.BaseURL)
-	if base == "" {
-		base = thoon.DefaultBaseURL
-	}
-	return fmt.Sprintf(
-		"%s/u/%s/%s/ch/%s/github-releases.json",
-		strings.TrimRight(base, "/"),
-		url.PathEscape(opts.Org),
-		url.PathEscape(opts.Project),
-		url.PathEscape(ch),
-	)
+	return client.GitHubReleasesURL(), nil
 }
 
 // CheckAndReport checks for updates via client and reports boot-ok on success.
-// Transient update check failures are returned to the caller without reporting a crash.
-func CheckAndReport(ctx context.Context, client *thoon.Client) (*thoon.UpdateResult, error) {
+// Transient update check failures are returned without reporting a crash.
+// If onError is non-nil, a boot-ok reporting error is forwarded to it instead of being dropped.
+func CheckAndReport(ctx context.Context, client *thoon.Client, onError func(error)) (*thoon.UpdateResult, error) {
 	if client == nil {
 		return nil, fmt.Errorf("thoon/selfupdate: client is required")
 	}
@@ -47,6 +34,8 @@ func CheckAndReport(ctx context.Context, client *thoon.Client) (*thoon.UpdateRes
 	if err != nil {
 		return nil, err
 	}
-	_ = client.ReportStart(ctx)
+	if err := client.ReportStart(ctx); err != nil && onError != nil {
+		onError(err)
+	}
 	return res, nil
 }
