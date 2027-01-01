@@ -1,6 +1,6 @@
 # Thoon SDK for Go
 
-Update checks, atomic verified downloads, changelogs, and Crash Guard reports for Go apps published with [Thoon](https://docs.thoon.dev). Standard library only.
+Update checks, atomic verified downloads, changelogs, and Crash Guard reports for Go desktop apps, CLIs, and embedded systems published with [Thoon](https://thoon.dev). Zero external runtime dependencies (standard library only).
 
 > [!WARNING]
 > Experimental, before v1. The API can still change.
@@ -59,7 +59,7 @@ go test -race ./...
 
 [TypeScript](https://github.com/thoon-dev/thoon-ts) · [Rust](https://github.com/thoon-dev/thoon-rs) · [Swift](https://github.com/thoon-dev/thoon-swift) · [Python](https://github.com/thoon-dev/thoon-python) · [.NET](https://github.com/thoon-dev/thoon-dotnet) · [Dart and Flutter](https://github.com/thoon-dev/thoon-dart) · [Java and Kotlin](https://github.com/thoon-dev/thoon-java) · [C++](https://github.com/thoon-dev/thoon-cpp)
 
-[Docs](https://docs.thoon.dev) · [CLI and GitHub Actions](https://github.com/thoon-dev/thoon) · [Examples](https://github.com/thoon-dev/examples)
+[Thoon](https://thoon.dev) · [Docs](https://docs.thoon.dev) · [CLI and GitHub Actions](https://github.com/thoon-dev/thoon) · [Examples](https://github.com/thoon-dev/examples)
 
 ## License
 
