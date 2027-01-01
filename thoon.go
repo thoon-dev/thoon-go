@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -30,6 +31,12 @@ const (
 	DefaultTelemetryTimeout = 5 * time.Second
 	MaxRedirects            = 5
 	MaxJSONBytes            = 1 << 20
+
+	maxETagEntries         = 64
+	maxCrashMessageBytes   = 2 << 10
+	maxCrashStackBytes     = 16 << 10
+	maxCrashSignatureBytes = 256
+	maxCrashErrorTypeBytes = 128
 )
 
 type UpdateStatus string
@@ -46,11 +53,13 @@ var (
 	ErrUntrustedURL     = errors.New("thoon: untrusted URL")
 	ErrTooManyRedirects = errors.New("thoon: exceeded maximum redirect limit")
 	ErrRedirectBlocked  = errors.New("thoon: redirect blocked")
+	ErrResponseTooLarge = errors.New("thoon: response exceeds maximum JSON size")
 )
 
 type HTTPStatusError struct {
-	Status int
-	Body   string
+	Status     int
+	Body       string
+	RetryAfter time.Duration
 }
 
 func (e *HTTPStatusError) Error() string {
@@ -94,14 +103,19 @@ type FeedURLs struct {
 	GitHubReleases string
 }
 
+type etagEntry struct {
+	etag    string
+	release *Release
+}
+
 type Client struct {
-	opts           Options
-	http           *http.Client
-	downloadHTTP   *http.Client
-	mu             sync.Mutex
-	feedETag       string
-	changelogETag  string
-	telemetryOff   bool
+	opts         Options
+	http         *http.Client
+	downloadHTTP *http.Client
+	mu           sync.Mutex
+	etagCache    map[string]etagEntry
+	etagOrder    []string
+	telemetryOff bool
 }
 
 type Asset struct {
@@ -224,21 +238,30 @@ func urlOrigin(u *url.URL) (scheme, host string, port string) {
 }
 
 func safeRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) >= MaxRedirects {
+	if len(via) > MaxRedirects {
 		return ErrTooManyRedirects
 	}
-	nextScheme := strings.ToLower(req.URL.Scheme)
-	if nextScheme != "http" && nextScheme != "https" {
-		return fmt.Errorf("%w: disallowed scheme %q", ErrRedirectBlocked, nextScheme)
+	if !isTrustedURL(req.URL) {
+		return fmt.Errorf("%w: untrusted redirect target", ErrRedirectBlocked)
 	}
 	if len(via) > 0 {
-		prev := via[len(via)-1]
-		ps, ph, pp := urlOrigin(prev.URL)
-		ns, nh, np := urlOrigin(req.URL)
-		if ps == "https" && ns == "http" {
+		origScheme, origHost, origPort := urlOrigin(via[0].URL)
+		prevScheme, _, _ := urlOrigin(via[len(via)-1].URL)
+		nextScheme, nextHost, nextPort := urlOrigin(req.URL)
+		if (prevScheme == "https" || origScheme == "https") && nextScheme == "http" {
 			return fmt.Errorf("%w: HTTPS to HTTP downgrade refused", ErrRedirectBlocked)
 		}
-		if ps != ns || ph != nh || pp != np {
+		sameOrigin := origScheme == nextScheme && origHost == nextHost && origPort == nextPort
+		if sameOrigin {
+			for _, hop := range via[1:] {
+				hs, hh, hp := urlOrigin(hop.URL)
+				if hs != origScheme || hh != origHost || hp != origPort {
+					sameOrigin = false
+					break
+				}
+			}
+		}
+		if !sameOrigin {
 			req.Header.Del("Authorization")
 			req.Header.Del("X-License-Key")
 			req.Header.Del("X-Device-Id")
@@ -256,9 +279,8 @@ func drainAndClose(body io.ReadCloser) {
 	_ = body.Close()
 }
 
-func IsTrustedURL(raw string) bool {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Host == "" || u.User != nil {
+func isTrustedURL(u *url.URL) bool {
+	if u == nil || u.Host == "" || u.User != nil {
 		return false
 	}
 	switch strings.ToLower(u.Scheme) {
@@ -270,6 +292,73 @@ func IsTrustedURL(raw string) bool {
 	default:
 		return false
 	}
+}
+
+func IsTrustedURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	return isTrustedURL(u)
+}
+
+func parseRetryAfter(raw string, now time.Time) time.Duration {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	if secs, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(s); err == nil {
+		d := t.Sub(now)
+		if d <= 0 {
+			return 0
+		}
+		return d
+	}
+	return 0
+}
+
+func httpStatusError(res *http.Response, body []byte) *HTTPStatusError {
+	var retryAfter time.Duration
+	if res.StatusCode == http.StatusTooManyRequests || res.StatusCode == http.StatusServiceUnavailable {
+		retryAfter = parseRetryAfter(res.Header.Get("Retry-After"), time.Now())
+	}
+	return &HTTPStatusError{
+		Status:     res.StatusCode,
+		Body:       string(body),
+		RetryAfter: retryAfter,
+	}
+}
+
+func readLimitedJSON(r io.Reader, dst any) error {
+	data, err := io.ReadAll(io.LimitReader(r, MaxJSONBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > MaxJSONBytes {
+		return ErrResponseTooLarge
+	}
+	return json.Unmarshal(data, dst)
+}
+
+func cloneRelease(r *Release) *Release {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	if r.Notes != nil {
+		n := *r.Notes
+		cp.Notes = &n
+	}
+	if r.Assets != nil {
+		cp.Assets = append([]Asset(nil), r.Assets...)
+	}
+	return &cp
 }
 
 func normalizeSHA256(raw string) (string, error) {
@@ -420,10 +509,21 @@ func (c *Client) setHeaders(req *http.Request, includeLicense bool) {
 	}
 }
 
+func firstTokenHeader(h http.Header, name string) string {
+	for _, raw := range h.Values(name) {
+		for _, part := range strings.Split(raw, ",") {
+			if tok := strings.TrimSpace(part); tok != "" {
+				return tok
+			}
+		}
+	}
+	return ""
+}
+
 func readSkew(h http.Header) *Skew {
-	minV := h.Get("X-Thoon-Min-Version")
-	status := h.Get("X-Thoon-Skew-Status")
-	offeredRaw := strings.TrimSpace(h.Get("X-Thoon-Offered"))
+	minV := firstTokenHeader(h, "X-Thoon-Min-Version")
+	status := firstTokenHeader(h, "X-Thoon-Skew-Status")
+	offeredRaw := firstTokenHeader(h, "X-Thoon-Offered")
 	var offered *bool
 	if offeredRaw == "1" || offeredRaw == "0" {
 		b := offeredRaw == "1"
@@ -433,6 +533,46 @@ func readSkew(h http.Header) *Skew {
 		return nil
 	}
 	return &Skew{MinVersion: minV, Status: status, Offered: offered}
+}
+
+func (c *Client) getETag(key string) (etagEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.etagCache == nil {
+		return etagEntry{}, false
+	}
+	entry, ok := c.etagCache[key]
+	if !ok {
+		return etagEntry{}, false
+	}
+	if entry.release != nil {
+		entry.release = cloneRelease(entry.release)
+	}
+	return entry, true
+}
+
+func (c *Client) setETag(key, etag string, rel *Release) {
+	etag = strings.TrimSpace(etag)
+	if etag == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.etagCache == nil {
+		c.etagCache = make(map[string]etagEntry, 8)
+	}
+	if _, exists := c.etagCache[key]; !exists {
+		if len(c.etagOrder) >= maxETagEntries {
+			oldest := c.etagOrder[0]
+			c.etagOrder = c.etagOrder[1:]
+			delete(c.etagCache, oldest)
+		}
+		c.etagOrder = append(c.etagOrder, key)
+	}
+	c.etagCache[key] = etagEntry{
+		etag:    etag,
+		release: cloneRelease(rel),
+	}
 }
 
 func (c *Client) CheckUpdate(ctx context.Context) (*UpdateResult, error) {
@@ -454,7 +594,8 @@ func (c *Client) CheckUpdateWith(ctx context.Context, opts CheckUpdateOptions) (
 		q.Set("osVersion", osV)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.feedBase("")+"/generic.json?"+q.Encode(), nil)
+	reqURL := c.feedBase("") + "/generic.json?" + q.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -463,9 +604,9 @@ func (c *Client) CheckUpdateWith(ctx context.Context, opts CheckUpdateOptions) (
 
 	etag := strings.TrimSpace(opts.IfNoneMatch)
 	if etag == "" {
-		c.mu.Lock()
-		etag = c.feedETag
-		c.mu.Unlock()
+		if cached, ok := c.getETag(reqURL); ok {
+			etag = cached.etag
+		}
 	}
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
@@ -478,7 +619,7 @@ func (c *Client) CheckUpdateWith(ctx context.Context, opts CheckUpdateOptions) (
 	defer drainAndClose(res.Body)
 
 	skew := readSkew(res.Header)
-	respETag := res.Header.Get("ETag")
+	respETag := strings.TrimSpace(res.Header.Get("ETag"))
 
 	switch res.StatusCode {
 	case http.StatusNoContent:
@@ -487,7 +628,19 @@ func (c *Client) CheckUpdateWith(ctx context.Context, opts CheckUpdateOptions) (
 		if respETag == "" {
 			respETag = etag
 		}
-		return &UpdateResult{Status: StatusNotModified, ETag: respETag, Skew: skew}, nil
+		var cachedRel *Release
+		var cachedAsset *Asset
+		if cached, ok := c.getETag(reqURL); ok && cached.etag == respETag && cached.release != nil {
+			cachedRel = cached.release
+			cachedAsset = selectAsset(cachedRel.Assets, c.opts.Platform, c.opts.Arch, opts.Component, opts.Variant)
+		}
+		return &UpdateResult{
+			Status:  StatusNotModified,
+			Release: cachedRel,
+			Asset:   cachedAsset,
+			ETag:    respETag,
+			Skew:    skew,
+		}, nil
 	case http.StatusUpgradeRequired:
 		body, _ := io.ReadAll(io.LimitReader(res.Body, MaxJSONBytes))
 		details := parseManualUpdate(body)
@@ -498,7 +651,7 @@ func (c *Client) CheckUpdateWith(ctx context.Context, opts CheckUpdateOptions) (
 		}, nil
 	case http.StatusOK:
 		var rel Release
-		if err := json.NewDecoder(io.LimitReader(res.Body, MaxJSONBytes)).Decode(&rel); err != nil {
+		if err := readLimitedJSON(res.Body, &rel); err != nil {
 			return nil, err
 		}
 		filtered := rel.Assets[:0]
@@ -509,11 +662,9 @@ func (c *Client) CheckUpdateWith(ctx context.Context, opts CheckUpdateOptions) (
 		}
 		rel.Assets = filtered
 		if respETag != "" {
-			c.mu.Lock()
-			c.feedETag = respETag
-			c.mu.Unlock()
+			c.setETag(reqURL, respETag, &rel)
 		}
-		asset := SelectAsset(rel.Assets, c.opts.Platform, c.opts.Arch)
+		asset := selectAsset(rel.Assets, c.opts.Platform, c.opts.Arch, opts.Component, opts.Variant)
 		return &UpdateResult{
 			Status:  StatusAvailable,
 			Release: &rel,
@@ -523,7 +674,7 @@ func (c *Client) CheckUpdateWith(ctx context.Context, opts CheckUpdateOptions) (
 		}, nil
 	default:
 		b, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-		return nil, &HTTPStatusError{Status: res.StatusCode, Body: string(b)}
+		return nil, httpStatusError(res, b)
 	}
 }
 
@@ -580,7 +731,7 @@ func (c *Client) DownloadVerified(ctx context.Context, asset *Asset, dst io.Writ
 	defer drainAndClose(res.Body)
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		b, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-		return &HTTPStatusError{Status: res.StatusCode, Body: string(b)}
+		return httpStatusError(res, b)
 	}
 	hasher := sha256.New()
 	if _, err := io.Copy(io.MultiWriter(dst, hasher), res.Body); err != nil {
@@ -663,22 +814,8 @@ func (c *Client) ReportStartWith(ctx context.Context, opts ReportStartOptions) e
 	if s := strings.TrimSpace(opts.RebootReason); s != "" {
 		payload["rebootReason"] = s
 	}
-	status, body, err := c.postReport(ctx, "boot-ok", payload)
-	if err != nil {
-		return err
-	}
-	if status == http.StatusAccepted && len(body) > 0 {
-		var resp struct {
-			Accepted *bool  `json:"accepted"`
-			Reason   string `json:"reason"`
-		}
-		if json.Unmarshal(body, &resp) == nil && resp.Accepted != nil && !*resp.Accepted && resp.Reason == "zero_telemetry" {
-			c.mu.Lock()
-			c.telemetryOff = true
-			c.mu.Unlock()
-		}
-	}
-	return nil
+	_, _, err := c.postReport(ctx, "boot-ok", payload)
+	return err
 }
 
 func (c *Client) ReportCrash(ctx context.Context, report CrashReport) error {
@@ -688,33 +825,46 @@ func (c *Client) ReportCrash(ctx context.Context, report CrashReport) error {
 	if off {
 		return nil
 	}
+	errType := sanitizeCrashField(strings.TrimSpace(report.ErrorType), maxCrashErrorTypeBytes)
+	message := sanitizeCrashField(report.Message, maxCrashMessageBytes)
+	signature := sanitizeCrashField(report.Signature, maxCrashSignatureBytes)
+	stack := sanitizeCrashField(report.Stack, maxCrashStackBytes)
+
 	payload := map[string]string{
 		"version":   c.opts.CurrentVersion,
 		"channel":   c.opts.Channel,
 		"platform":  c.opts.Platform,
 		"arch":      c.opts.Arch,
-		"errorType": report.ErrorType,
-		"message":   report.Message,
+		"errorType": errType,
+		"message":   message,
 	}
-	if report.Signature != "" {
-		payload["signature"] = report.Signature
+	if signature != "" {
+		payload["signature"] = signature
 	}
-	if report.Stack != "" {
-		payload["stack"] = report.Stack
+	if stack != "" {
+		payload["stack"] = stack
 	}
 	if report.Format != "" {
 		payload["format"] = report.Format
 	}
-	status, _, err := c.postReport(ctx, "", payload)
-	if err != nil {
-		return err
-	}
+	_, _, err := c.postReport(ctx, "", payload)
+	return err
+}
+
+func isZeroTelemetryResponse(status int, body []byte) bool {
 	if status == http.StatusNoContent {
-		c.mu.Lock()
-		c.telemetryOff = true
-		c.mu.Unlock()
+		return true
 	}
-	return nil
+	if status == http.StatusAccepted && len(body) > 0 {
+		var resp struct {
+			Accepted *bool  `json:"accepted"`
+			Reason   string `json:"reason"`
+		}
+		if json.Unmarshal(body, &resp) == nil && resp.Accepted != nil && !*resp.Accepted && resp.Reason == "zero_telemetry" {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Client) postReport(ctx context.Context, suffix string, payload map[string]string) (int, []byte, error) {
@@ -745,9 +895,242 @@ func (c *Client) postReport(ctx context.Context, suffix string, payload map[stri
 	defer drainAndClose(res.Body)
 	respBody, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return res.StatusCode, respBody, &HTTPStatusError{Status: res.StatusCode, Body: string(respBody)}
+		return res.StatusCode, respBody, httpStatusError(res, respBody)
+	}
+	if isZeroTelemetryResponse(res.StatusCode, respBody) {
+		c.mu.Lock()
+		c.telemetryOff = true
+		c.mu.Unlock()
 	}
 	return res.StatusCode, respBody, nil
+}
+
+func sanitizeCrashField(s string, maxBytes int) string {
+	if s == "" || maxBytes <= 0 {
+		return ""
+	}
+	preCap := maxBytes*2 + 4096
+	if len(s) > preCap {
+		s = truncateUTF8(s, preCap)
+	}
+	return truncateUTF8(scrubPII(s), maxBytes)
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isASCIIDigit(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
+func isIdentChar(b byte) bool {
+	return isASCIIAlpha(b) || isASCIIDigit(b) || b == '_'
+}
+
+func isPathUserStop(b byte) bool {
+	switch b {
+	case '/', '\\', ' ', '\t', '\n', '\r', '"', '\'', ')', ']', '}', ',', ';', ':':
+		return true
+	default:
+		return false
+	}
+}
+
+func isTokenStop(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\r', '"', '\'', ',', ';', ')', ']', '}':
+		return true
+	default:
+		return false
+	}
+}
+
+func isEmailLocalChar(b byte) bool {
+	return isASCIIAlpha(b) || isASCIIDigit(b) || b == '.' || b == '_' || b == '%' || b == '+' || b == '-'
+}
+
+func isEmailDomainChar(b byte) bool {
+	return isASCIIAlpha(b) || isASCIIDigit(b) || b == '.' || b == '-'
+}
+
+func hasValidEmailTLD(domain string) bool {
+	dot := strings.LastIndexByte(domain, '.')
+	if dot <= 0 || dot >= len(domain)-2 {
+		return false
+	}
+	tld := domain[dot+1:]
+	for i := 0; i < len(tld); i++ {
+		if !isASCIIAlpha(tld[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func scrubPII(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = scrubHomePaths(s)
+	s = scrubBearerTokens(s)
+	s = scrubEmails(s)
+	return s
+}
+
+func scrubHomePaths(s string) string {
+	var b strings.Builder
+	n := len(s)
+	i := 0
+	for i < n {
+		// Match /Users/<name> or /home/<name>
+		if s[i] == '/' {
+			prefixLen := 0
+			if strings.HasPrefix(s[i:], "/Users/") {
+				prefixLen = len("/Users/")
+			} else if strings.HasPrefix(s[i:], "/home/") {
+				prefixLen = len("/home/")
+			}
+			if prefixLen > 0 {
+				uStart := i + prefixLen
+				uEnd := uStart
+				for uEnd < n && !isPathUserStop(s[uEnd]) {
+					uEnd++
+				}
+				if uEnd > uStart {
+					if b.Len() == 0 {
+						b.Grow(n)
+						b.WriteString(s[:i])
+					}
+					b.WriteString(s[i:uStart])
+					b.WriteString("<redacted>")
+					i = uEnd
+					continue
+				}
+			}
+		}
+		// Match <drive>:\Users\<name> or <drive>:/Users/<name> (case-insensitive)
+		if i+9 <= n && isASCIIAlpha(s[i]) && s[i+1] == ':' && (s[i+2] == '\\' || s[i+2] == '/') &&
+			strings.EqualFold(s[i+3:i+8], "users") && (s[i+8] == '\\' || s[i+8] == '/') {
+			uStart := i + 9
+			uEnd := uStart
+			for uEnd < n && !isPathUserStop(s[uEnd]) {
+				uEnd++
+			}
+			if uEnd > uStart {
+				if b.Len() == 0 {
+					b.Grow(n)
+					b.WriteString(s[:i])
+				}
+				b.WriteString(s[i:uStart])
+				b.WriteString("<redacted>")
+				i = uEnd
+				continue
+			}
+		}
+		if b.Len() > 0 {
+			b.WriteByte(s[i])
+		}
+		i++
+	}
+	if b.Len() == 0 {
+		return s
+	}
+	return b.String()
+}
+
+func scrubBearerTokens(s string) string {
+	var b strings.Builder
+	n := len(s)
+	i := 0
+	for i < n {
+		if i+7 <= n && (i == 0 || !isIdentChar(s[i-1])) &&
+			strings.EqualFold(s[i:i+6], "bearer") && (s[i+6] == ' ' || s[i+6] == '\t') {
+			tStart := i + 6
+			for tStart < n && (s[tStart] == ' ' || s[tStart] == '\t') {
+				tStart++
+			}
+			tEnd := tStart
+			for tEnd < n && !isTokenStop(s[tEnd]) {
+				tEnd++
+			}
+			if tEnd > tStart {
+				if b.Len() == 0 {
+					b.Grow(n)
+					b.WriteString(s[:i])
+				}
+				b.WriteString("Bearer <redacted>")
+				i = tEnd
+				continue
+			}
+		}
+		if b.Len() > 0 {
+			b.WriteByte(s[i])
+		}
+		i++
+	}
+	if b.Len() == 0 {
+		return s
+	}
+	return b.String()
+}
+
+func scrubEmails(s string) string {
+	if strings.IndexByte(s, '@') < 0 {
+		return s
+	}
+	var b strings.Builder
+	n := len(s)
+	lastWritten := 0
+	i := 0
+	for i < n {
+		if s[i] == '@' {
+			localStart := i
+			for localStart > lastWritten && isEmailLocalChar(s[localStart-1]) {
+				localStart--
+			}
+			for localStart < i && s[localStart] == '.' {
+				localStart++
+			}
+			domEnd := i + 1
+			for domEnd < n && isEmailDomainChar(s[domEnd]) {
+				domEnd++
+			}
+			for domEnd > i+1 && (s[domEnd-1] == '.' || s[domEnd-1] == '-') {
+				domEnd--
+			}
+			if localStart < i && domEnd > i+1 && hasValidEmailTLD(s[i+1:domEnd]) {
+				if b.Len() == 0 {
+					b.Grow(n)
+				}
+				b.WriteString(s[lastWritten:localStart])
+				b.WriteString("<redacted-email>")
+				lastWritten = domEnd
+				i = domEnd
+				continue
+			}
+		}
+		i++
+	}
+	if lastWritten == 0 {
+		return s
+	}
+	b.WriteString(s[lastWritten:])
+	return b.String()
 }
 
 func (c *Client) Changelog(ctx context.Context, opts ChangelogOptions) (*ChangelogPage, error) {
@@ -777,9 +1160,9 @@ func (c *Client) Changelog(ctx context.Context, opts ChangelogOptions) (*Changel
 
 	etag := strings.TrimSpace(opts.IfNoneMatch)
 	if etag == "" {
-		c.mu.Lock()
-		etag = c.changelogETag
-		c.mu.Unlock()
+		if cached, ok := c.getETag(target); ok {
+			etag = cached.etag
+		}
 	}
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
@@ -791,7 +1174,7 @@ func (c *Client) Changelog(ctx context.Context, opts ChangelogOptions) (*Changel
 	}
 	defer drainAndClose(res.Body)
 
-	respETag := res.Header.Get("ETag")
+	respETag := strings.TrimSpace(res.Header.Get("ETag"))
 	if res.StatusCode == http.StatusNotModified {
 		if respETag == "" {
 			respETag = etag
@@ -805,10 +1188,10 @@ func (c *Client) Changelog(ctx context.Context, opts ChangelogOptions) (*Changel
 	}
 	if res.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-		return nil, &HTTPStatusError{Status: res.StatusCode, Body: string(b)}
+		return nil, httpStatusError(res, b)
 	}
 	var page ChangelogPage
-	if err := json.NewDecoder(io.LimitReader(res.Body, MaxJSONBytes)).Decode(&page); err != nil {
+	if err := readLimitedJSON(res.Body, &page); err != nil {
 		return nil, err
 	}
 	for i := range page.Releases {
@@ -817,38 +1200,60 @@ func (c *Client) Changelog(ctx context.Context, opts ChangelogOptions) (*Changel
 		}
 	}
 	if respETag != "" {
-		c.mu.Lock()
-		c.changelogETag = respETag
-		c.mu.Unlock()
+		c.setETag(target, respETag, nil)
 	}
 	page.ETag = respETag
 	return &page, nil
 }
 
 func SelectAsset(assets []Asset, platform, arch string) *Asset {
+	return selectAsset(assets, platform, arch, "", "")
+}
+
+func selectAsset(assets []Asset, platform, arch, component, variant string) *Asset {
 	targetPlatform := NormalizePlatform(platform)
 	targetArch := NormalizeArch(arch)
-	pick := func(component string) *Asset {
+	targetComponent := strings.TrimSpace(component)
+	targetVariant := strings.TrimSpace(variant)
+
+	match := func(a *Asset, comp, varFilter, archFilter string) bool {
+		if a.Kind != "full" {
+			return false
+		}
+		if comp != "" && !strings.EqualFold(a.Component, comp) {
+			return false
+		}
+		if varFilter != "" && !strings.EqualFold(a.Variant, varFilter) {
+			return false
+		}
+		ap := NormalizePlatform(a.Platform)
+		if ap != targetPlatform && ap != "any" {
+			return false
+		}
+		return NormalizeArch(a.Arch) == archFilter
+	}
+
+	pick := func(comp, varFilter string) *Asset {
 		for i := range assets {
-			a := &assets[i]
-			ap := NormalizePlatform(a.Platform)
-			if a.Kind == "full" && a.Component == component && (ap == targetPlatform || ap == "any") && NormalizeArch(a.Arch) == targetArch {
-				return a
+			if match(&assets[i], comp, varFilter, targetArch) {
+				return &assets[i]
 			}
 		}
 		for i := range assets {
-			a := &assets[i]
-			ap := NormalizePlatform(a.Platform)
-			if a.Kind == "full" && a.Component == component && (ap == targetPlatform || ap == "any") && NormalizeArch(a.Arch) == "universal" {
-				return a
+			if match(&assets[i], comp, varFilter, "universal") {
+				return &assets[i]
 			}
 		}
 		return nil
 	}
-	if a := pick("main"); a != nil {
+
+	if targetComponent != "" {
+		return pick(targetComponent, targetVariant)
+	}
+	if a := pick("main", targetVariant); a != nil {
 		return a
 	}
-	return pick("cli")
+	return pick("cli", targetVariant)
 }
 
 // Lifecycle is a shared thread-safe startup/shutdown/error coordinator used by

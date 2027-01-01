@@ -6,6 +6,7 @@ package wails
 import (
 	"context"
 	"fmt"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -59,16 +60,18 @@ func (b *Bridge) OnShutdown(ctx context.Context) {
 // RecoverCrash recovers any panic in a Wails bound method or startup goroutine
 // and forwards it to Crash Guard. Usage: `defer bridge.RecoverCrash(ctx, "startup")`.
 func (b *Bridge) RecoverCrash(ctx context.Context, location string) {
+	_ = ctx
 	r := recover()
 	if r == nil {
 		return
 	}
-	rctx, cancel := context.WithTimeout(ctx, b.lc.ReportTimeout)
+	rctx, cancel := context.WithTimeout(context.Background(), b.lc.ReportTimeout)
 	defer cancel()
 	if err := b.lc.Client.ReportCrash(rctx, thoon.CrashReport{
 		ErrorType: "wails_panic",
 		Message:   fmt.Sprint(r),
 		Signature: "wails:" + location,
+		Stack:     string(debug.Stack()),
 	}); err != nil {
 		b.lc.RecordError(err)
 	}
@@ -83,7 +86,9 @@ func (b *Bridge) CheckForUpdates(ctx context.Context) (*thoon.UpdateResult, erro
 		return nil, err
 	}
 	b.mu.Lock()
-	b.lastCheck = res
+	if res.Status != thoon.StatusNotModified || b.lastCheck == nil {
+		b.lastCheck = res
+	}
 	cb := b.onUpdate
 	b.mu.Unlock()
 	b.lc.ClearError()

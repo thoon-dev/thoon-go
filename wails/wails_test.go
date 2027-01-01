@@ -16,12 +16,19 @@ func strPtr(s string) *string { return &s }
 func TestBridgeLifecycleAndUpdateCheck(t *testing.T) {
 	var mu sync.Mutex
 	var paths []string
+	var crashPayload map[string]string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		paths = append(paths, r.URL.Path)
 		mu.Unlock()
 		switch r.URL.Path {
 		case "/u/acme/desk/ch/stable/generic.json":
+			if r.Header.Get("If-None-Match") == `"wails-etag-1"` {
+				w.Header().Set("ETag", `"wails-etag-1"`)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", `"wails-etag-1"`)
 			_ = json.NewEncoder(w).Encode(thoon.Release{
 				Version: "2.0.0",
 				Notes:   strPtr("Major update"),
@@ -30,7 +37,15 @@ func TestBridgeLifecycleAndUpdateCheck(t *testing.T) {
 					FileName: "app.dmg", SHA256: "abc", URL: "https://api.thoon.dev/r/a1",
 				}},
 			})
-		case "/c/desk/boot-ok", "/c/desk":
+		case "/c/desk/boot-ok":
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"accepted":true}`))
+		case "/c/desk":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			crashPayload = body
+			mu.Unlock()
 			w.WriteHeader(http.StatusAccepted)
 			_, _ = w.Write([]byte(`{"accepted":true}`))
 		default:
@@ -80,8 +95,20 @@ func TestBridgeLifecycleAndUpdateCheck(t *testing.T) {
 		t.Fatalf("expected cached check")
 	}
 
+	// 304 NotModified must preserve prior StatusAvailable LastCheck.
+	res304, err := bridge.CheckForUpdates(ctx)
+	if err != nil || res304.Status != thoon.StatusNotModified {
+		t.Fatalf("expected StatusNotModified, got res=%+v err=%v", res304, err)
+	}
+	if bridge.LastCheck() == nil || bridge.LastCheck().Status != thoon.StatusAvailable || bridge.LastCheck().Release.Version != "2.0.0" {
+		t.Fatalf("expected LastCheck to preserve prior StatusAvailable on 304, got %+v", bridge.LastCheck())
+	}
+
+	// RecoverCrash must succeed even when caller ctx is already cancelled, and include stack trace.
+	cancelledCtx, cancel := context.WithCancel(ctx)
+	cancel()
 	func() {
-		defer bridge.RecoverCrash(ctx, "bound_method")
+		defer bridge.RecoverCrash(cancelledCtx, "bound_method")
 		panic("wails panic")
 	}()
 
@@ -92,7 +119,10 @@ func TestBridgeLifecycleAndUpdateCheck(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(paths) != 3 {
-		t.Fatalf("expected 3 HTTP calls, got %d: %v", len(paths), paths)
+	if len(paths) != 4 {
+		t.Fatalf("expected 4 HTTP calls, got %d: %v", len(paths), paths)
+	}
+	if crashPayload == nil || crashPayload["stack"] == "" {
+		t.Fatalf("expected RecoverCrash to send non-empty stack trace, got %+v", crashPayload)
 	}
 }

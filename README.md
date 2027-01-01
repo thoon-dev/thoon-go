@@ -6,7 +6,7 @@ Update checks, atomic verified downloads, changelogs, and Crash Guard reports fo
 > Experimental, before v1. The API can still change.
 
 ```bash
-go get github.com/thoon-dev/thoon-go@v0.2.0
+go get github.com/thoon-dev/thoon-go@latest
 ```
 
 ```go

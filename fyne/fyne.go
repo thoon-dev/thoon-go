@@ -65,7 +65,7 @@ func NewHelper(cfg Config) (*Helper, error) {
 // (`SetOnStarted`, `SetOnStopped`).
 func (h *Helper) AttachLifecycle() (onStarted func(), onStopped func()) {
 	onStarted = func() {
-		h.lc.ReportStartOnce(context.Background())
+		go h.lc.ReportStartOnce(context.Background())
 	}
 	onStopped = func() {
 		h.lc.MarkStopped()
@@ -95,6 +95,12 @@ func (h *Helper) CheckAndPrompt(ctx context.Context) (*UpdatePrompt, error) {
 		return nil, err
 	}
 	h.lc.ClearError()
+	if res.Status == thoon.StatusCurrent {
+		h.mu.Lock()
+		h.prompt = nil
+		h.mu.Unlock()
+		return nil, nil
+	}
 	prompt := BuildPrompt(h.appName, res)
 	if prompt == nil {
 		return nil, nil
